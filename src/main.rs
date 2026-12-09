@@ -41,9 +41,9 @@ fn analyze(path: &str) -> Result<()> {
         let flag = if p.uncertain { " (uncertain)" } else { "" };
         println!("  {:<24} {:.2}{flag}   next: {}", p.name, p.score, alts.join(", "));
     }
-    let have: Vec<String> = tt.perks.iter().map(|p| p.name.clone()).collect();
-    let r = rank::rank(&tt.weapon, &have);
+    let r = rank::rank_reading(&tt.weapon, &tt.perks, tt.missed_perks());
     println!("=> {:?}, grade {} (score {:.2}){}", r.verdict, r.grade, r.score, if r.trash { ", trash-listed" } else { "" });
+    println!("  certainty {:?}", r.certainty);
     for (label, b) in [("PvE", &r.pve), ("PvP", &r.pvp)] {
         if let Some(b) = b {
             println!("  {label} {} ({:.2}): has {:?}, wants {:?}", b.grade, b.score, b.have, b.missing);
@@ -180,6 +180,51 @@ mod tests {
         let Some(tooltip::Found::Weapon(other)) = rec.find(&ocr, &other).unwrap() else { panic!() };
         let mut tt = spare_rations(&mut rec, &ocr, "spare_rations_hover_mag.png");
         assert!(!tt.fill_from(&other));
+    }
+
+    /// OCR merges the vault's item count ("952") into the name line when the tooltip opens
+    /// beside it.
+    #[test]
+    #[ignore = "needs data/ and network for icons"]
+    fn name_merged_with_vault_count() {
+        let img = image::open("tests/fixtures/service_revolver_vault_count.png").unwrap().to_rgba8();
+        let mut rec = tooltip::Recognizer::new(data::load().unwrap());
+        let Some(tooltip::Found::Weapon(tt)) = rec.find(&ocr::Ocr::new().unwrap(), &img).unwrap() else {
+            panic!("no weapon tooltip");
+        };
+        assert_eq!(tt.weapon.name, "Service Revolver");
+        assert_eq!(tt.perks.len(), 10);
+        assert!(tt.unread.is_empty());
+    }
+
+    /// The game's perk popup hides cells; without the earlier reading that must never say DELETE.
+    #[test]
+    #[ignore = "needs data/ and network for icons"]
+    fn covered_perks_are_unsure_not_delete() {
+        let (mut rec, ocr) = (tooltip::Recognizer::new(data::load().unwrap()), ocr::Ocr::new().unwrap());
+        let tt = spare_rations(&mut rec, &ocr, "spare_rations_hover_mag.png");
+        assert!(!tt.unread.is_empty());
+        let r = rank::rank_reading(&tt.weapon, &tt.perks, tt.missed_perks());
+        assert_eq!(r.verdict, rank::Verdict::Unsure);
+        // A clean reading of the same weapon is confident.
+        let full = spare_rations(&mut rec, &ocr, "spare_rations_detail.png");
+        let r = rank::rank_reading(&full.weapon, &full.perks, full.missed_perks());
+        assert_eq!((r.verdict, r.certainty), (rank::Verdict::Keep, rank::Certainty::High));
+    }
+
+    /// The square masterwork slot at the end of the first row is not a missed perk.
+    #[test]
+    #[ignore = "needs data/ and network for icons"]
+    fn masterwork_slot_is_not_a_missed_perk() {
+        let img = image::open("tests/fixtures/relentless_vault_masterwork.png").unwrap().to_rgba8();
+        let mut rec = tooltip::Recognizer::new(data::load().unwrap());
+        let Some(tooltip::Found::Weapon(tt)) = rec.find(&ocr::Ocr::new().unwrap(), &img).unwrap() else {
+            panic!("no weapon tooltip");
+        };
+        assert_eq!(tt.weapon.name, "Relentless");
+        assert_eq!(tt.missed_perks(), 0);
+        let r = rank::rank_reading(&tt.weapon, &tt.perks, tt.missed_perks());
+        assert_eq!((r.verdict, r.certainty), (rank::Verdict::Keep, rank::Certainty::High));
     }
 
     /// Armor inspect view in "Build Stats" mode: the piece's stats are the green ▲ deltas.

@@ -47,11 +47,20 @@ pub struct Tooltip {
     pub width: f32,
     pub height: f32,
     pub perks: Vec<DetectedPerk>,
+    /// Icon-shaped cells no perk matched (covered by the game's perk popup, mid-animation, ...):
+    /// (x, y, d) like a perk's circle bounds. Each could be a perk the ranking doesn't see.
+    pub unread: Vec<(f32, f32, f32)>,
     /// Read from the full-screen inspect view rather than a hover tooltip.
     pub inspect: bool,
 }
 
 impl Tooltip {
+    /// Unidentified cells that likely hide a perk: those in a column with identified perks.
+    /// A lone one at the end of the first row is the masterwork slot, which isn't a perk.
+    pub fn missed_perks(&self) -> usize {
+        self.unread.iter().filter(|&&(x, _, d)| self.perks.iter().any(|p| (p.x - x).abs() < d * 0.5)).count()
+    }
+
     /// Icon center relative to the panel's top-left, in icon diameters: stable while the
     /// inspect view drifts with the cursor.
     fn cell(&self, p: &DetectedPerk) -> (f32, f32) {
@@ -81,6 +90,8 @@ impl Tooltip {
                 }
             }
         }
+        // Cells the earlier reading identified are no longer unread.
+        self.unread.retain(|&(x, y, d)| !add.iter().any(|q| (q.x - x).abs() < d * 0.5 && (q.y - y).abs() < d * 0.5));
         self.perks.extend(add);
         // Reading order: rows top to bottom, then left to right.
         let (left, top) = (self.left, self.top);
@@ -117,6 +128,30 @@ pub struct DetectedPerk {
     pub d: f32,
     /// Top candidates (name, score, icon path), best first.
     pub alts: Vec<(String, f32, String)>,
+}
+
+impl DetectedPerk {
+    /// Lead of the best match over the runner-up icon.
+    pub fn margin(&self) -> f32 {
+        self.alts.get(1).map_or(1.0, |r| self.score - r.1)
+    }
+}
+
+/// Groups perks into the perk grid's columns (left to right), each top to bottom.
+pub fn perk_columns(perks: &[DetectedPerk]) -> Vec<Vec<&DetectedPerk>> {
+    let mut ps: Vec<&DetectedPerk> = perks.iter().collect();
+    ps.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let mut cols: Vec<Vec<&DetectedPerk>> = Vec::new();
+    for p in ps {
+        match cols.last_mut() {
+            Some(c) if (p.x - c[0].x).abs() < p.d * 0.5 => c.push(p),
+            _ => cols.push(vec![p]),
+        }
+    }
+    for c in &mut cols {
+        c.sort_by(|a, b| a.y.total_cmp(&b.y));
+    }
+    cols
 }
 
 pub struct Recognizer {
@@ -199,11 +234,11 @@ impl Recognizer {
             let width = hh * 46.0;
             let grid_top = perks_h.bottom() + hh * 0.5;
             let grid_bottom = mods_h.map_or(grid_top + REF_ICON * s * 3.0, |m| m.y - hh * 0.3);
-            let perks = self.read_perks(img, &weapon, left, grid_top, width, grid_bottom - grid_top, s)?;
+            let (perks, unread) = self.read_perks(img, &weapon, left, grid_top, width, grid_bottom - grid_top, s)?;
             // The rect starts at the header, not the name: the badge goes to its right and must
             // not cover a long name (our window is blanked out of the next capture).
             let top = perks_h.y - hh;
-            return Ok(Some(Found::Weapon(Tooltip { weapon, left, top, width, height: grid_bottom - top, perks, inspect: true })));
+            return Ok(Some(Found::Weapon(Tooltip { weapon, left, top, width, height: grid_bottom - top, perks, unread, inspect: true })));
         }
         if let Some(mods_h) = lines.iter().find(|l| similar(&l.text, "ARMOR MODS") > 0.8) {
             let Some(ai) = inspect_name(lines, mods_h, self.index.armor.iter().map(|a| (&a.name, &a.flavor))) else {
@@ -240,15 +275,17 @@ impl Recognizer {
             None => grid_top + 200.0 * s,
         };
         let height = flavor.map(|l| l.bottom() + 40.0 * s).unwrap_or(grid_bottom + 60.0 * s) - top;
-        let perks = self.read_perks(img, &weapon, left, grid_top, width, grid_bottom - grid_top, s)?;
-        Ok(Tooltip { weapon, left, top, width, height, perks, inspect: false })
+        let (perks, unread) = self.read_perks(img, &weapon, left, grid_top, width, grid_bottom - grid_top, s)?;
+        Ok(Tooltip { weapon, left, top, width, height, perks, unread, inspect: false })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn read_perks(&mut self, img: &RgbaImage, weapon: &Weapon, x0: f32, y0: f32, w: f32, h: f32, s: f32) -> Result<Vec<DetectedPerk>> {
+    fn read_perks(&mut self, img: &RgbaImage, weapon: &Weapon, x0: f32, y0: f32, w: f32, h: f32, s: f32) -> Result<(Vec<DetectedPerk>, Vec<(f32, f32, f32)>)> {
         let circles = find_circles(img, x0, y0, w, h, s);
-        let mut out = Vec::new();
-        for (cx, cy, d) in circles {
+        let (mut out, mut unread) = (Vec::new(), Vec::new());
+        // Extrapolated cells, held back until their column shows a solid match.
+        let mut extra: Vec<(Option<DetectedPerk>, (f32, f32, f32))> = Vec::new();
+        for (cx, cy, d, extrapolated) in circles {
             let crop = glyph_from_screen(img, cx, cy, d);
             let mut scored: Vec<(String, f32, String)> = Vec::new();
             for perk in &weapon.perks {
@@ -283,14 +320,28 @@ impl Recognizer {
                 let top: Vec<String> = scored.iter().map(|(n, s, _)| format!("{n} {s:.2}")).collect();
                 eprintln!("circle ({cx:.0},{cy:.0}) d={d:.0}: {}", top.join(" | "));
             }
-            let Some((name, score, _)) = scored.first().cloned() else { continue };
-            let margin = scored.get(1).map_or(1.0, |r| score - r.1);
-            if score >= 0.5 {
-                let uncertain = margin < 0.04;
-                out.push(DetectedPerk { name, score, uncertain, x: cx - d / 2.0, y: cy - d / 2.0, d, alts: scored });
+            let cell = (cx - d / 2.0, cy - d / 2.0, d);
+            let perk = scored.first().cloned().filter(|f| f.1 >= 0.5).map(|(name, score, _)| {
+                let margin = scored.get(1).map_or(1.0, |r| score - r.1);
+                DetectedPerk { name, score, uncertain: margin < 0.04, x: cell.0, y: cell.1, d, alts: scored }
+            });
+            match (extrapolated, perk) {
+                (true, p) => extra.push((p, cell)),
+                (false, Some(p)) => out.push(p),
+                (false, None) => unread.push(cell),
             }
         }
-        Ok(out)
+        let solid_cols: Vec<f32> =
+            extra.iter().filter_map(|(p, c)| p.as_ref().filter(|p| p.score >= SOLID_MATCH).map(|_| c.0)).collect();
+        for (p, c) in extra {
+            if solid_cols.iter().any(|&x| (x - c.0).abs() < c.2 * 0.5) {
+                match p {
+                    Some(p) => out.push(p),
+                    None => unread.push(c),
+                }
+            }
+        }
+        Ok((out, unread))
     }
 }
 
@@ -315,11 +366,17 @@ fn name_above<'a, 'n>(
     candidates: &[usize],
     name: impl Fn(usize) -> &'n str,
 ) -> Option<(usize, &'a Line)> {
-    // Name lines: directly above the type line, left-aligned with it, taller text.
+    // Name lines: directly above the type line, left-aligned with it, taller text. OCR can merge
+    // screen text just left of the panel into the name ("952 SERVICE REVOLVER", the vault
+    // count), so a line that overhangs the panel's left edge also qualifies.
+    let slack = tl.h * 1.5;
+    let overhangs = |l: &Line| l.x < tl.x - slack && l.right() > tl.x + slack;
     let mut above: Vec<&Line> = lines
         .iter()
         .enumerate()
-        .filter(|&(i, l)| i != ti && l.bottom() <= tl.y + 4.0 && tl.y - l.bottom() < tl.h * 6.0 && (l.x - tl.x).abs() < tl.h * 1.5)
+        .filter(|&(i, l)| {
+            i != ti && l.bottom() <= tl.y + 4.0 && tl.y - l.bottom() < tl.h * 6.0 && ((l.x - tl.x).abs() < slack || overhangs(l))
+        })
         .map(|(_, l)| l)
         .collect();
     above.sort_by(|a, b| b.y.total_cmp(&a.y)); // nearest first
@@ -328,10 +385,16 @@ fn name_above<'a, 'n>(
     let mut text = String::new();
     for (n, l) in above.iter().take(3).enumerate() {
         text = if n == 0 { l.text.clone() } else { format!("{} {}", l.text, text) };
-        for &i in candidates {
-            let sc = similar(&text, name(i));
-            if best.is_none_or(|(b, _, _)| sc > b) {
-                best = Some((sc, i, l));
+        // An overhanging line may carry stray leading words; try without up to two of them.
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let drops = if overhangs(l) { words.len().saturating_sub(1).min(2) } else { 0 };
+        for k in 0..=drops {
+            let t = words[k..].join(" ");
+            for &i in candidates {
+                let sc = similar(&t, name(i));
+                if best.is_none_or(|(b, _, _)| sc > b) {
+                    best = Some((sc, i, l));
+                }
             }
         }
     }
@@ -723,7 +786,7 @@ fn is_word(w: &str, name: &str) -> bool {
 
 /// Connected components of "bright" pixels in the grid region whose size fits a perk icon.
 /// Returns circle centers and diameter.
-fn find_circles(img: &RgbaImage, x0: f32, y0: f32, w: f32, h: f32, s: f32) -> Vec<(f32, f32, f32)> {
+fn find_circles(img: &RgbaImage, x0: f32, y0: f32, w: f32, h: f32, s: f32) -> Vec<(f32, f32, f32, bool)> {
     let (iw, ih) = img.dimensions();
     let x0 = x0.max(0.0) as u32;
     let y0 = y0.max(0.0) as u32;
@@ -813,27 +876,50 @@ fn find_circles(img: &RgbaImage, x0: f32, y0: f32, w: f32, h: f32, s: f32) -> Ve
     };
     let rows = cluster(seeds.iter().map(|s| s.1).collect());
     let mut cols = cluster(seeds.iter().map(|s| s.0).collect());
+    // Clean-circle span; columns outside it are extrapolated.
+    let (seed_lo, seed_hi) = (cols[0] - d_ref / 3.0, cols[cols.len() - 1] + d_ref / 3.0);
     let pitch = cols.windows(2).map(|w| w[1] - w[0]).filter(|&g| g > d_ref * 0.9).fold(f32::MAX, f32::min);
     if pitch < d_ref * 2.0 {
         let (first, last) = (cols[0], cols[cols.len() - 1]);
         let n = ((last - first) / pitch).round() as usize;
         let pitch = if n > 0 { (last - first) / n as f32 } else { pitch };
         cols = (0..=n).map(|k| first + k as f32 * pitch).collect();
+        // Columns past the outermost clean circle (neighbors whose glows merged into one blob)
+        // are only found by stepping on; the fill and rim checks below reject empty ones, and
+        // `read_perks` keeps such a column only if it holds a solid match (the masterwork
+        // slot at the end of the first row passes the rim check but matches no perk well).
+        let half = d_ref / 2.0;
+        let mut x = first - pitch;
+        while x - half >= 0.0 {
+            cols.insert(0, x);
+            x -= pitch;
+        }
+        let mut x = last + pitch;
+        while x + half <= rw as f32 {
+            cols.push(x);
+            x += pitch;
+        }
     }
     let r = d_ref / 2.0 - 3.0;
     let mut out = Vec::new();
+    let mut sats = Vec::new();
     for &cy in &rows {
         for &cx in &cols {
-            let (mut on, mut total) = (0u32, 0u32);
+            let (mut on, mut total, mut sat) = (0u32, 0u32, 0u64);
             for y in (cy - r).max(0.0) as u32..((cy + r) as u32).min(rh) {
                 for x in (cx - r).max(0.0) as u32..((cx + r) as u32).min(rw) {
                     let (dx, dy) = (x as f32 - cx, y as f32 - cy);
                     if dx * dx + dy * dy <= r * r {
                         total += 1;
                         on += fg(x, y) as u32;
+                        let p = img.get_pixel(x0 + x, y0 + y).0;
+                        sat += (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) as u64;
                     }
                 }
             }
+            // Mean color saturation (max - min channel): perk icons are blue or gold, the
+            // masterwork slot is grey.
+            let sat = if total == 0 { 0.0 } else { sat as f32 / total as f32 };
             if total == 0 || on as f32 / total as f32 <= 0.05 {
                 continue;
             }
@@ -851,12 +937,24 @@ fn find_circles(img: &RgbaImage, x0: f32, y0: f32, w: f32, h: f32, s: f32) -> Ve
                 })
                 .count();
             if std::env::var_os("D2_DEBUG").is_some() {
-                eprintln!("  cell ({:.0},{:.0}) fill {:.2} rim {lit}/{SPOKES}", x0 as f32 + cx, y0 as f32 + cy, on as f32 / total as f32);
+                eprintln!("  cell ({:.0},{:.0}) fill {:.2} rim {lit}/{SPOKES} sat {sat:.0}", x0 as f32 + cx, y0 as f32 + cy, on as f32 / total as f32);
             }
             // Real icons light 24+ of 32 (thin grey rings included); the cursor about 1.
             if lit * 2 > SPOKES as usize {
-                out.push((x0 as f32 + cx, y0 as f32 + cy, d_ref));
+                out.push((x0 as f32 + cx, y0 as f32 + cy, d_ref, cx < seed_lo || cx > seed_hi));
+                sats.push(sat);
             }
+        }
+    }
+    // The masterwork slot: alone in the last column and grey (selected perks in the first row
+    // are blue or gold; masterwork slots measure ~8, perk icons 35+). It passes every shape
+    // check and loosely resembles some perk icons, so it must never reach the matcher.
+    if let Some(last) = out.iter().map(|c| c.0).max_by(f32::total_cmp) {
+        let in_last: Vec<usize> = (0..out.len()).filter(|&i| (out[i].0 - last).abs() < d_ref * 0.5).collect();
+        if let [i] = in_last[..]
+            && sats[i] < 20.0
+        {
+            out.remove(i);
         }
     }
     out
@@ -876,6 +974,9 @@ fn glyph_from_screen(img: &RgbaImage, cx: f32, cy: f32, d: f32) -> GrayImage {
 }
 
 pub const GLYPH_FRAC: f32 = 0.78;
+
+/// A match this strong is a real perk icon (correct matches score ~0.7–0.95).
+const SOLID_MATCH: f32 = 0.65;
 
 /// Manifest icon -> glyph intensity (luma × alpha) on a slightly larger canvas so
 /// `best_ncc` can try small shifts and scales.

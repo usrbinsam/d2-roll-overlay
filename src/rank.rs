@@ -1,12 +1,98 @@
 //! Scores a detected roll against the wishlist.
 
 use crate::data::{Roll, Weapon};
+use crate::tooltip::{DetectedPerk, perk_columns};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Keep,
     Delete,
     NoData,
+    /// The reading could be wrong in a way that changes Keep/Delete.
+    Unsure,
+}
+
+/// How far to trust a reading.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Certainty {
+    High,
+    /// Something was read with low confidence, but no plausible misread changes the verdict.
+    Medium(String),
+    /// A plausible misread or a missed perk could change the verdict.
+    Low(String),
+}
+
+/// Correct matches score ~0.7–0.9 and lead the runner-up by 0.1+; below either, a perk is
+/// doubtful and only counts toward the verdict if every plausible alternative agrees.
+const SOLID_SCORE: f32 = 0.65;
+const SOLID_MARGIN: f32 = 0.08;
+/// Barrel, mag, two traits: fewer columns than this means some weren't read.
+const MIN_COLUMNS: usize = 4;
+
+pub fn doubtful(p: &DetectedPerk) -> bool {
+    p.uncertain || p.score < SOLID_SCORE || p.margin() < SOLID_MARGIN
+}
+
+/// Why the perk grid looks incompletely read, if it does: too few columns, or a hole
+/// between columns wider than the grid's pitch.
+fn missing_columns(perks: &[DetectedPerk]) -> Option<String> {
+    let cols = perk_columns(perks);
+    if cols.len() < MIN_COLUMNS {
+        return Some(format!("only {} perk columns read", cols.len()));
+    }
+    let xs: Vec<f32> = cols.iter().map(|c| c[0].x).collect();
+    let gaps: Vec<f32> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+    let pitch = gaps.iter().copied().fold(f32::MAX, f32::min);
+    gaps.iter().any(|&g| g > pitch * 1.6).then(|| "a perk column wasn't read".to_string())
+}
+
+/// Ranks what the recognizer read, downgrading to `Unsure` when a doubtful perk (swapped for
+/// its runner-up icon, or dropped), a missed column, or `unread` icon cells that matched no
+/// perk could flip Keep/Delete.
+pub fn rank_reading(weapon: &Weapon, perks: &[DetectedPerk], unread: usize) -> Rank {
+    let have: Vec<String> = perks.iter().map(|p| p.name.clone()).collect();
+    let mut r = rank(weapon, &have);
+    if r.verdict == Verdict::NoData {
+        return r;
+    }
+    let doubts: Vec<&DetectedPerk> = perks.iter().filter(|p| doubtful(p)).collect();
+    let mut flip: Option<String> = None;
+    for p in &doubts {
+        let without: Vec<String> = have.iter().filter(|n| **n != p.name).cloned().collect();
+        let mut variants = vec![(without.clone(), format!("{}? may be misread", p.name))];
+        if let Some((alt, _, _)) = p.alts.get(1) {
+            let mut v = without;
+            v.push(alt.clone());
+            variants.push((v, format!("{}? could be {alt}", p.name)));
+        }
+        if let Some((_, why)) = variants.into_iter().find(|(v, _)| rank(weapon, v).verdict != r.verdict) {
+            flip = Some(why);
+            break;
+        }
+    }
+    let missing = match unread {
+        0 => missing_columns(perks),
+        1 => Some("1 perk icon couldn't be identified".to_string()),
+        n => Some(format!("{n} perk icons couldn't be identified")),
+    };
+    r.certainty = match (flip, missing) {
+        (Some(why), _) => {
+            r.verdict = Verdict::Unsure;
+            Certainty::Low(why)
+        }
+        // Unread perks can only add to the score, so a Keep stands; a Delete might not.
+        (None, Some(why)) if r.verdict == Verdict::Delete => {
+            r.verdict = Verdict::Unsure;
+            Certainty::Low(why)
+        }
+        (None, Some(why)) => Certainty::Medium(why),
+        (None, None) if !doubts.is_empty() => {
+            let n = doubts.len();
+            Certainty::Medium(format!("{n} perk{} unclear, verdict holds either way", if n == 1 { "" } else { "s" }))
+        }
+        (None, None) => Certainty::High,
+    };
+    r
 }
 
 #[derive(Debug, Clone)]
@@ -18,6 +104,9 @@ pub struct Rank {
     pub pve: Option<Best>,
     pub pvp: Option<Best>,
     pub trash: bool,
+    /// Perks on this item that are part of a best-matching wishlist roll (overall, PvE or PvP).
+    pub counts: Vec<String>,
+    pub certainty: Certainty,
 }
 
 #[derive(Debug, Clone)]
@@ -83,7 +172,15 @@ pub fn rank(weapon: &Weapon, have: &[String]) -> Rank {
     } else {
         Verdict::Keep
     };
-    Rank { grade: g, verdict, score, pve, pvp, trash }
+    let mut counts: Vec<String> = Vec::new();
+    for b in [&any, &pve, &pvp].into_iter().flatten() {
+        for p in &b.have {
+            if !counts.contains(p) {
+                counts.push(p.clone());
+            }
+        }
+    }
+    Rank { grade: g, verdict, score, pve, pvp, trash, counts, certainty: Certainty::High }
 }
 
 // ---- armor ----

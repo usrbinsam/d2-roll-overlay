@@ -1,7 +1,7 @@
 //! The overlay: a click-through, always-on-top window that sits next to the in-game tooltip.
 //! A worker thread captures the screen around the cursor, recognizes the tooltip and ranks it.
 
-use crate::rank::{self, ArmorRank, Rank, Verdict};
+use crate::rank::{self, ArmorRank, Certainty, Rank, Verdict};
 use crate::tooltip::{Found, Recognizer};
 use crate::{data, ocr, win};
 use anyhow::Result;
@@ -30,9 +30,37 @@ impl Shown {
 
 #[derive(Clone)]
 enum Body {
-    Weapon { rank: Rank, perks: Vec<(String, bool)> },
-    Armor { rank: ArmorRank, stats: Vec<(&'static str, u32)> },
+    /// `columns`: the perks read, grouped like the tooltip's perk grid (left to right, each
+    /// column top to bottom), as (name, doubtful).
+    Weapon { rank: Rank, columns: Vec<Vec<(String, bool)>> },
+    Armor { rank: ArmorRank, stats: Vec<(&'static str, u32)>, certainty: Certainty },
+    /// Found a tooltip, waiting for consecutive readings to agree.
+    Reading,
 }
+
+impl Body {
+    /// Everything the badge would say, to tell whether consecutive readings agree.
+    fn key(&self, name: &str) -> String {
+        match self {
+            Body::Weapon { rank, columns } => {
+                format!("{name}|{:?}|{}|{:?}|{columns:?}", rank.verdict, rank.grade, rank.certainty)
+            }
+            Body::Armor { rank, stats, certainty } => format!("{name}|{:?}|{}|{stats:?}|{certainty:?}", rank.verdict, rank.grade),
+            Body::Reading => format!("{name}|reading"),
+        }
+    }
+
+    fn certainty(&self) -> Option<&Certainty> {
+        match self {
+            Body::Weapon { rank, .. } => Some(&rank.certainty),
+            Body::Armor { certainty, .. } => Some(certainty),
+            Body::Reading => None,
+        }
+    }
+}
+
+/// Consecutive identical readings (~120 ms apart) before a badge is shown.
+const STABLE: u32 = 3;
 
 #[derive(Default)]
 struct State {
@@ -137,7 +165,11 @@ fn exclude_from_capture(hwnd: isize) {
 /// this keeps the overlay visible in screen shares and recordings.
 fn mask_own_window(img: &mut image::RgbaImage, hwnd: isize, origin: (i32, i32)) {
     use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+    // A hidden window keeps its last rect, which may now lie over the next tooltip.
+    if !unsafe { IsWindowVisible(HWND(hwnd as _)) }.as_bool() {
+        return;
+    }
     let mut r = RECT::default();
     if unsafe { GetWindowRect(HWND(hwnd as _), &mut r) }.is_err() {
         return;
@@ -203,9 +235,14 @@ fn worker(ctx: &egui::Context, state: &Mutex<State>, always: bool, hwnd: Option<
     // The last inspect-view reading, so perks hidden under the game's perk tooltip while the
     // cursor hovers the grid keep counting (see `Tooltip::fill_from`).
     let mut last_inspect: Option<(crate::tooltip::Tooltip, std::time::Instant)> = None;
+    // The latest reading and how many frames in a row it has come out the same.
+    let mut pending: Option<(String, u32)> = None;
+    // The reading the badge currently shows.
+    let mut shown_key: Option<String> = None;
     loop {
         std::thread::sleep(Duration::from_millis(120));
         if demo.is_none() && !always && !destiny_focused() {
+            (pending, shown_key) = (None, None);
             set(None, "waiting for Destiny 2");
             continue;
         }
@@ -237,6 +274,7 @@ fn worker(ctx: &egui::Context, state: &Mutex<State>, always: bool, hwnd: Option<
         let mut img = match capture {
             Ok(i) => i,
             Err(e) => {
+                (pending, shown_key) = (None, None);
                 set(None, &format!("capture failed: {e}"));
                 continue;
             }
@@ -249,11 +287,13 @@ fn worker(ctx: &egui::Context, state: &Mutex<State>, always: bool, hwnd: Option<
         let found = match rec.find(&ocr, &img) {
             Ok(f) => f,
             Err(e) => {
+                (pending, shown_key) = (None, None);
                 set(None, &format!("recognize failed: {e:#}"));
                 continue;
             }
         };
         let Some(found) = found else {
+            (pending, shown_key) = (None, None);
             set(None, "no tooltip");
             continue;
         };
@@ -271,16 +311,22 @@ fn worker(ctx: &egui::Context, state: &Mutex<State>, always: bool, hwnd: Option<
                     }
                     last_inspect = Some((tt.clone(), std::time::Instant::now()));
                 }
-                let have: Vec<String> = tt.perks.iter().map(|p| p.name.clone()).collect();
-                Body::Weapon {
-                    rank: rank::rank(&tt.weapon, &have),
-                    perks: tt.perks.iter().map(|p| (p.name.clone(), p.uncertain)).collect(),
-                }
+                Body::Weapon { rank: rank::rank_reading(&tt.weapon, &tt.perks, tt.missed_perks()), columns: perk_columns(&tt.perks) }
             }
-            Found::Armor(at) => Body::Armor {
-                rank: rank::rank_armor(&at.armor.tier, &at.stats, at.archetype, at.tier),
-                stats: at.stats,
-            },
+            Found::Armor(at) => {
+                let mut r = rank::rank_armor(&at.armor.tier, &at.stats, at.archetype, at.tier);
+                // A printed tier decides the grade on its own; otherwise every stat matters.
+                let n = at.stats.len();
+                let certainty = if at.tier.is_some() || n == rank::STATS.len() || n == 0 {
+                    Certainty::High
+                } else if r.verdict == Verdict::Delete {
+                    r.verdict = Verdict::Unsure;
+                    Certainty::Low(format!("only {n} of 6 stats read"))
+                } else {
+                    Certainty::Medium(format!("only {n} of 6 stats read"))
+                };
+                Body::Armor { rank: r, stats: at.stats, certainty }
+            }
         };
         // Beside the tooltip, on whichever side has room (all physical pixels).
         let ox = (mx + x0) as f32;
@@ -293,17 +339,35 @@ fn worker(ctx: &egui::Context, state: &Mutex<State>, always: bool, hwnd: Option<
             (left - gap - w_px as f32).max(mx as f32)
         };
         let y = (my as f32 + t_top).max(my as f32);
-        set(
-            Some(Shown {
-                name,
-                body,
-                x: x.round() as i32,
-                y: y.round() as i32,
-                w_px,
-                mon_y: (my_mon, my_mon + mh),
-            }),
-            "ok",
-        );
+        let at = |name: String, body: Body| Shown {
+            name,
+            body,
+            x: x.round() as i32,
+            y: y.round() as i32,
+            w_px,
+            mon_y: (my_mon, my_mon + mh),
+        };
+        // Only show a verdict once it has read the same way on STABLE frames in a row: one bad
+        // frame (fade-in, cursor over an icon) never reaches the screen.
+        let key = body.key(&name);
+        if pending.as_ref().is_some_and(|(k, _)| *k == key) {
+            pending.as_mut().unwrap().1 += 1;
+        } else {
+            pending = Some((key.clone(), 1));
+        }
+        if pending.as_ref().unwrap().1 < STABLE {
+            // Keep the badge only while this frame reads exactly what it shows. Matching on the
+            // name alone isn't enough: deleting an item slides the next one into the same slot,
+            // and it may be another copy of the same weapon with different perks. Otherwise
+            // say it's still reading, never the previous item's verdict.
+            if shown_key.as_ref() != Some(&key) {
+                shown_key = None;
+                set(Some(at(name, Body::Reading)), "settling");
+            }
+            continue;
+        }
+        shown_key = Some(key);
+        set(Some(at(name, body)), "ok");
     }
 }
 
@@ -312,32 +376,56 @@ struct App {
     hwnd: Option<isize>,
 }
 
-const W: f32 = 380.0;
+const W: f32 = 420.0;
+/// Body text size; egui's default (~12.5) is hard to read over a game from a normal distance.
+const TEXT: f32 = 16.0;
 const GOOD: Color32 = Color32::from_rgb(140, 210, 150);
 const WANT: Color32 = Color32::from_rgb(200, 170, 110);
+const DIM: Color32 = Color32::from_rgb(175, 175, 185);
 
-fn weapon_details(ui: &mut egui::Ui, rank: &Rank, perks: &[(String, bool)], accent: Color32) {
+/// The perks read, by grid column, as (name, doubtful).
+fn perk_columns(perks: &[crate::tooltip::DetectedPerk]) -> Vec<Vec<(String, bool)>> {
+    crate::tooltip::perk_columns(perks)
+        .into_iter()
+        .map(|c| c.into_iter().map(|p| (p.name.clone(), rank::doubtful(p))).collect())
+        .collect()
+}
+
+/// One perk as read: outlined in green when it counts toward the grade, `?` when unsure.
+fn perk_chip(ui: &mut egui::Ui, name: &str, uncertain: bool, counts: bool) {
+    let text = if uncertain { format!("{name}?") } else { name.to_string() };
+    let (color, stroke) = if counts { (GOOD, egui::Stroke::new(1.5, GOOD)) } else { (DIM, egui::Stroke::new(1.0, Color32::from_gray(70))) };
+    egui::Frame::new().stroke(stroke).corner_radius(4.0).inner_margin(egui::Margin::symmetric(5, 1)).show(ui, |ui| {
+        let t = RichText::new(text).size(TEXT - 1.0).color(color);
+        ui.label(if counts { t.strong() } else { t });
+    });
+}
+
+fn weapon_details(ui: &mut egui::Ui, rank: &Rank, columns: &[Vec<(String, bool)>], accent: Color32) {
     if rank.trash {
-        ui.label(RichText::new("On the community trash list").color(accent));
+        ui.label(RichText::new("On the community trash list").size(TEXT).color(accent));
     }
     for (label, best) in [("PvE", &rank.pve), ("PvP", &rank.pvp)] {
         let Some(b) = best else { continue };
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{label} {}", b.grade)).strong().color(NEAR_WHITE));
-            if !b.have.is_empty() {
-                ui.label(RichText::new(b.have.join(", ")).color(GOOD));
-            }
+            ui.label(RichText::new(format!("{label} {}", b.grade)).size(TEXT).strong().color(NEAR_WHITE));
             if !b.missing.is_empty() {
-                ui.label(RichText::new(format!("wants {}", b.missing.join(", "))).color(WANT));
+                ui.label(RichText::new(format!("wants {}", b.missing.join(", "))).size(TEXT).color(WANT));
             }
         });
     }
     if rank.verdict == Verdict::NoData {
-        ui.label(RichText::new("No community wishlist entries for this weapon.").color(Color32::GRAY));
+        ui.label(RichText::new("No community wishlist entries for this weapon.").size(TEXT).color(Color32::GRAY));
     }
-    ui.add_space(2.0);
-    let read: Vec<String> = perks.iter().map(|(n, unsure)| if *unsure { format!("{n}?") } else { n.clone() }).collect();
-    ui.label(RichText::new(format!("read: {}", read.join(", "))).small().color(Color32::DARK_GRAY));
+    ui.add_space(4.0);
+    for col in columns {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+            for (name, unsure) in col {
+                perk_chip(ui, name, *unsure, rank.counts.contains(name));
+            }
+        });
+    }
 }
 
 fn armor_details(ui: &mut egui::Ui, rank: &ArmorRank, stats: &[(&'static str, u32)]) {
@@ -373,6 +461,21 @@ fn armor_details(ui: &mut egui::Ui, rank: &ArmorRank, stats: &[(&'static str, u3
         }
     });
 }
+fn certainty_line(ui: &mut egui::Ui, c: &Certainty) {
+    let (level, color, why) = match c {
+        Certainty::High => ("High", GOOD, None),
+        Certainty::Medium(w) => ("Medium", WANT, Some(w)),
+        Certainty::Low(w) => ("Low", Color32::from_rgb(230, 110, 90), Some(w)),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Certainty").size(TEXT - 1.0).color(DIM));
+        ui.label(RichText::new(level).size(TEXT - 1.0).strong().color(color));
+        if let Some(w) = why {
+            ui.label(RichText::new(format!("({w})")).size(TEXT - 1.0).color(DIM));
+        }
+    });
+}
+
 /// Pure white is the color key (`win`) and would be see-through, so text never uses it.
 const NEAR_WHITE: Color32 = Color32::from_rgb(250, 250, 250);
 
@@ -393,16 +496,22 @@ impl eframe::App for App {
             return;
         };
         let ppp = ctx.pixels_per_point();
+        ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(TEXT));
 
         let (verdict, grade) = match &s.body {
-            Body::Weapon { rank, .. } => (rank.verdict, rank.grade),
-            Body::Armor { rank, .. } => (rank.verdict, rank.grade),
+            Body::Weapon { rank, .. } => (Some(rank.verdict), rank.grade),
+            Body::Armor { rank, .. } => (Some(rank.verdict), rank.grade),
+            Body::Reading => (None, ""),
         };
         let (accent, word) = match verdict {
-            Verdict::Keep => (Color32::from_rgb(80, 200, 120), "KEEP"),
-            Verdict::Delete => (Color32::from_rgb(230, 80, 70), "DELETE"),
-            Verdict::NoData => (Color32::from_rgb(160, 160, 170), "NO DATA"),
+            Some(Verdict::Keep) => (Color32::from_rgb(80, 200, 120), "KEEP"),
+            Some(Verdict::Delete) => (Color32::from_rgb(230, 80, 70), "DELETE"),
+            Some(Verdict::NoData) => (Color32::from_rgb(160, 160, 170), "NO DATA"),
+            Some(Verdict::Unsure) => (WANT, "UNSURE"),
+            None => (Color32::from_rgb(110, 110, 120), "READING..."),
         };
+        // An unsure grade is only a best guess.
+        let grade = if verdict == Some(Verdict::Unsure) { format!("{grade}?") } else { grade.to_string() };
         egui::Frame::new()
             .fill(Color32::from_rgba_unmultiplied(16, 14, 20, 235))
             .stroke(egui::Stroke::new(2.0, accent))
@@ -417,9 +526,15 @@ impl eframe::App for App {
                         ui.label(RichText::new(&s.name).color(Color32::GRAY));
                     });
                 });
+                if verdict != Some(Verdict::NoData)
+                    && let Some(c) = s.body.certainty()
+                {
+                    certainty_line(ui, c);
+                }
                 match &s.body {
-                    Body::Weapon { rank, perks } => weapon_details(ui, rank, perks, accent),
-                    Body::Armor { rank, stats } => armor_details(ui, rank, stats),
+                    Body::Weapon { rank, columns } => weapon_details(ui, rank, columns, accent),
+                    Body::Armor { rank, stats, .. } => armor_details(ui, rank, stats),
+                    Body::Reading => {}
                 }
             });
         // Fit the window to the content (physical pixels; `win::place` skips no-ops).
