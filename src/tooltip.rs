@@ -820,6 +820,10 @@ fn find_circles(img: &RgbaImage, x0: f32, y0: f32, w: f32, h: f32, s: f32) -> Ve
     let mut seen = vec![false; (rw * rh) as usize];
     let d_ref = REF_ICON * s;
     let mut seeds: Vec<(f32, f32)> = Vec::new();
+    // Rows only: the unselected perks under the vault tooltip's selected row are dim rings whose
+    // blobs come out a little short or narrow, so none qualifies as a clean circle. Their bottom
+    // edge still sits on the row; the columns come from the clean circles above them.
+    let mut row_seeds: Vec<f32> = Vec::new();
     for sy in 0..rh {
         for sx in 0..rw {
             if seen[(sy * rw + sx) as usize] || !fg(sx, sy) {
@@ -853,6 +857,8 @@ fn find_circles(img: &RgbaImage, x0: f32, y0: f32, w: f32, h: f32, s: f32) -> Ve
             // to the top-left. Anchor on the bottom-right corner.
             if bw >= d_ref * 0.85 && bh >= d_ref * 0.85 && bw <= d_ref * 1.45 && bh <= d_ref * 1.45 {
                 seeds.push((bx1 as f32 + 1.0 - d_ref / 2.0, by1 as f32 + 1.0 - d_ref / 2.0));
+            } else if bw >= d_ref * 0.7 && bh >= d_ref * 0.8 && bw <= d_ref * 1.45 && bh <= d_ref * 1.45 {
+                row_seeds.push(by1 as f32 + 1.0 - d_ref / 2.0);
             }
         }
     }
@@ -874,7 +880,7 @@ fn find_circles(img: &RgbaImage, x0: f32, y0: f32, w: f32, h: f32, s: f32) -> Ve
         }
         groups.iter().map(|g| g.iter().sum::<f32>() / g.len() as f32).collect()
     };
-    let rows = cluster(seeds.iter().map(|s| s.1).collect());
+    let rows = cluster(seeds.iter().map(|s| s.1).chain(row_seeds).collect());
     let mut cols = cluster(seeds.iter().map(|s| s.0).collect());
     // Clean-circle span; columns outside it are extrapolated.
     let (seed_lo, seed_hi) = (cols[0] - d_ref / 3.0, cols[cols.len() - 1] + d_ref / 3.0);

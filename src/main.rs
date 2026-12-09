@@ -235,6 +235,28 @@ mod tests {
         assert_eq!((r.verdict, r.certainty), (rank::Verdict::Keep, rank::Certainty::High));
     }
 
+    /// The vault tooltip's second row of perks is dim grey rings, none a clean circle on its own.
+    #[test]
+    #[ignore = "needs data/ and network for icons"]
+    fn dim_second_row_in_vault_tooltip() {
+        let img = image::open("tests/fixtures/gridskipper_vault_dim_row.png").unwrap().to_rgba8();
+        let mut rec = tooltip::Recognizer::new(data::load().unwrap());
+        let Some(tooltip::Found::Weapon(tt)) = rec.find(&ocr::Ocr::new().unwrap(), &img).unwrap() else {
+            panic!("no weapon tooltip");
+        };
+        assert_eq!(tt.weapon.name, "Gridskipper");
+        let names: Vec<&str> = tt.perks.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Chambered Compensator", "Appended Mag", "Lone Wolf", "Frenzy", "Splicer Surge",
+                "Extended Barrel", "Flared Magwell", "Demolitionist", "Destabilizing Rounds",
+            ]
+        );
+        let r = rank::rank_reading(&tt.weapon, &tt.perks, tt.missed_perks());
+        assert_eq!((r.verdict, r.grade), (rank::Verdict::Keep, "S"));
+    }
+
     /// Armor inspect view in "Build Stats" mode: the piece's stats are the green ▲ deltas.
     #[test]
     #[ignore = "needs data/"]
