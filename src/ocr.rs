@@ -37,6 +37,15 @@ impl Ocr {
 
     /// Recognizes text in `img`. Coordinates are in `img` pixels.
     pub fn read(&self, img: &RgbaImage) -> Result<Vec<Line>> {
+        self.recognize(img, false)
+    }
+
+    /// Like `read`, but one entry per word.
+    pub fn read_words(&self, img: &RgbaImage) -> Result<Vec<Line>> {
+        self.recognize(img, true)
+    }
+
+    fn recognize(&self, img: &RgbaImage, per_word: bool) -> Result<Vec<Line>> {
         let mut bgra = img.as_raw().clone();
         for px in bgra.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
@@ -57,7 +66,13 @@ impl Ocr {
             let mut words = Vec::new();
             for w in line.Words()? {
                 let r = w.BoundingRect()?;
+                if per_word {
+                    out.push(Line { text: w.Text()?.to_string_lossy(), x: r.X, y: r.Y, w: r.Width, h: r.Height });
+                }
                 words.push((r.X, r.Y, r.Width, r.Height));
+            }
+            if per_word {
+                continue;
             }
             if words.is_empty() {
                 continue;

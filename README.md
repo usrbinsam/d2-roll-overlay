@@ -2,7 +2,12 @@
 
 Click-through overlay for Destiny 2 on Windows. Hover a weapon in your inventory or vault and a
 badge appears beside the tooltip: **KEEP / DELETE**, a grade (S–D), and which community-recommended
-perks the roll has or is missing, for PvE and PvP.
+perks the roll has or is missing, for PvE and PvP. Hover armor and it shows KEEP / DELETE, a grade,
+the archetype and the stats it's built around.
+
+It also works on the full-screen inspect view (right-click an item), for weapons and armor. There the
+badge sits to the right of the perks or mods. For armor in "Build Stats" mode, the stats used are the
+green ▲ values (this piece's contribution), and the tier comes from the ◆ pips under the emblem.
 
 It only reads the screen. It never sends input to the game or touches your account.
 
@@ -17,6 +22,17 @@ It only reads the screen. It never sends input to the game or touches your accou
    wishlist (the same one DIM uses). Traits count double, barrels and mags single. The best
    matching roll gives the grade: S = exact, A ≥ 80%, B ≥ 60% (KEEP), and C/D or trash-listed
    (DELETE).
+
+Armor has no community wishlist, so it's graded on its stats instead. OCR finds the type line
+(`Helmet`, `Leg Armor`, `Hunter Cloak`, …) under a known armor name and reads the six stat rows.
+
+- If the tooltip shows `Tier N`, that sets the grade: 5 = S, 4 = A, 3 = B, 2 = C, 1 = D.
+- Archetype pieces (Gunner, Grenadier, …; read from the tooltip, or worked out from the two top
+  stats) are graded on primary + secondary + tertiary: S ≥ 75 (a Tier 5 piece), A ≥ 68, B ≥ 60,
+  C ≥ 52.
+- Legacy (pre-Edge of Fate) rolls spread points over all six stats. They're graded on the total
+  (B ≥ 64, C ≥ 58) and never above B.
+- S–B is KEEP and C–D is DELETE. Exotics are always KEEP.
 
 ## Use
 

@@ -12,9 +12,27 @@ fn analyze(path: &str) -> Result<()> {
     let mut rec = tooltip::Recognizer::new(data::load()?);
     let ocr = ocr::Ocr::new()?;
     let t0 = std::time::Instant::now();
-    let Some(tt) = rec.find(&ocr, &img)? else {
-        println!("no weapon tooltip found ({:?})", t0.elapsed());
-        return Ok(());
+    let tt = match rec.find(&ocr, &img)? {
+        None => {
+            println!("no weapon or armor tooltip found ({:?})", t0.elapsed());
+            return Ok(());
+        }
+        Some(tooltip::Found::Armor(a)) => {
+            println!("{} ({}, {}) in {:?}", a.armor.name, a.armor.kind, a.armor.tier, t0.elapsed());
+            println!("panel at ({:.0},{:.0}) {:.0}x{:.0}", a.left, a.top, a.width, a.height);
+            println!("  read: archetype {:?}, tier {:?}, stats {:?}", a.archetype, a.tier, a.stats);
+            let r = rank::rank_armor(&a.armor.tier, &a.stats, a.archetype, a.tier);
+            println!(
+                "=> {:?}, grade {} (total {}){}{}",
+                r.verdict,
+                r.grade,
+                r.total,
+                r.archetype.map(|a| format!(", {a}: {}", r.focus.join(" / "))).unwrap_or_default(),
+                if r.legacy { ", legacy roll" } else { "" },
+            );
+            return Ok(());
+        }
+        Some(tooltip::Found::Weapon(t)) => t,
     };
     println!("{} ({}, {}) in {:?}", tt.weapon.name, tt.weapon.kind, tt.weapon.tier, t0.elapsed());
     println!("panel at ({:.0},{:.0}) {:.0}x{:.0}", tt.left, tt.top, tt.width, tt.height);
@@ -81,7 +99,9 @@ mod tests {
     fn prolonged_engagement_screenshot() {
         let img = image::open("tests/fixtures/prolonged_engagement.png").unwrap().to_rgba8();
         let mut rec = tooltip::Recognizer::new(data::load().unwrap());
-        let tt = rec.find(&ocr::Ocr::new().unwrap(), &img).unwrap().expect("tooltip");
+        let Some(tooltip::Found::Weapon(tt)) = rec.find(&ocr::Ocr::new().unwrap(), &img).unwrap() else {
+            panic!("no weapon tooltip");
+        };
         assert_eq!(tt.weapon.name, "Prolonged Engagement");
         let names: Vec<&str> = tt.perks.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
@@ -92,5 +112,87 @@ mod tests {
             ]
         );
         assert!(tt.perks.iter().all(|p| !p.uncertain));
+    }
+
+    /// The full-screen inspect view (right-click an item), where OCR misses the type line.
+    #[test]
+    #[ignore = "needs data/ and network for icons"]
+    fn chroma_rush_inspect_screenshot() {
+        let img = image::open("tests/fixtures/chroma_rush_detail.png").unwrap().to_rgba8();
+        let mut rec = tooltip::Recognizer::new(data::load().unwrap());
+        let Some(tooltip::Found::Weapon(tt)) = rec.find(&ocr::Ocr::new().unwrap(), &img).unwrap() else {
+            panic!("no weapon found");
+        };
+        assert_eq!(tt.weapon.name, "Chroma Rush");
+        let names: Vec<&str> = tt.perks.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Full Bore", "Accurized Rounds", "Dynamic Sway Reduction", "Target Lock", "Splicer Surge", "Kill Tracker",
+                "Smallbore", "Tactical Mag", "Stopping Power", "Kinetic Tremors", "Crucible Tracker",
+            ]
+        );
+        assert!(tt.perks.iter().all(|p| !p.uncertain));
+    }
+
+    const SPARE_RATIONS: [&str; 13] = [
+        "Fluted Barrel", "Tactical Mag", "Snapshot Sights", "Kill Clip", "Gun and Run", "Kill Tracker",
+        "Smallbore", "Extended Mag", "Moving Target", "Eye of the Storm", "Crucible Tracker",
+        "Firefly", "One for All",
+    ];
+
+    fn spare_rations(rec: &mut tooltip::Recognizer, ocr: &ocr::Ocr, file: &str) -> tooltip::Tooltip {
+        let img = image::open(format!("tests/fixtures/{file}")).unwrap().to_rgba8();
+        let Some(tooltip::Found::Weapon(tt)) = rec.find(ocr, &img).unwrap() else {
+            panic!("no weapon found in {file}");
+        };
+        assert_eq!(tt.weapon.name, "Spare Rations");
+        assert!(tt.inspect);
+        tt
+    }
+
+    /// The cursor parked in an empty grid cell is not a perk.
+    #[test]
+    #[ignore = "needs data/ and network for icons"]
+    fn cursor_in_empty_cell_is_not_a_perk() {
+        let (mut rec, ocr) = (tooltip::Recognizer::new(data::load().unwrap()), ocr::Ocr::new().unwrap());
+        let tt = spare_rations(&mut rec, &ocr, "spare_rations_cursor_empty_cell.png");
+        let names: Vec<&str> = tt.perks.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, SPARE_RATIONS);
+    }
+
+    /// Hovering a perk opens the game's tooltip over part of the grid; the earlier reading of the
+    /// same view fills the hidden cells back in.
+    #[test]
+    #[ignore = "needs data/ and network for icons"]
+    fn hidden_perks_filled_from_previous_reading() {
+        let (mut rec, ocr) = (tooltip::Recognizer::new(data::load().unwrap()), ocr::Ocr::new().unwrap());
+        let full = spare_rations(&mut rec, &ocr, "spare_rations_detail.png");
+        for file in ["spare_rations_hover_mag.png", "spare_rations_hover_origin.png"] {
+            let mut tt = spare_rations(&mut rec, &ocr, file);
+            assert!(tt.perks.len() < SPARE_RATIONS.len(), "{file} should hide some perks");
+            assert!(tt.fill_from(&full), "{file}");
+            let names: Vec<&str> = tt.perks.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, SPARE_RATIONS, "{file}");
+        }
+        // Another weapon's reading is never merged in.
+        let other = image::open("tests/fixtures/chroma_rush_detail.png").unwrap().to_rgba8();
+        let Some(tooltip::Found::Weapon(other)) = rec.find(&ocr, &other).unwrap() else { panic!() };
+        let mut tt = spare_rations(&mut rec, &ocr, "spare_rations_hover_mag.png");
+        assert!(!tt.fill_from(&other));
+    }
+
+    /// Armor inspect view in "Build Stats" mode: the piece's stats are the green ▲ deltas.
+    #[test]
+    #[ignore = "needs data/"]
+    fn luminopotent_mask_inspect_screenshot() {
+        let img = image::open("tests/fixtures/luminopotent_mask_detail.png").unwrap().to_rgba8();
+        let mut rec = tooltip::Recognizer::new(data::load().unwrap());
+        let Some(tooltip::Found::Armor(a)) = rec.find(&ocr::Ocr::new().unwrap(), &img).unwrap() else {
+            panic!("no armor found");
+        };
+        assert_eq!(a.armor.name, "Luminopotent Mask");
+        assert_eq!(a.stats, [("Health", 2), ("Melee", 2), ("Grenade", 6), ("Super", 8), ("Class", 16), ("Weapons", 35)]);
+        assert_eq!(a.tier, Some(2));
     }
 }

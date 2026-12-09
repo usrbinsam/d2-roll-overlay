@@ -85,3 +85,140 @@ pub fn rank(weapon: &Weapon, have: &[String]) -> Rank {
     };
     Rank { grade: g, verdict, score, pve, pvp, trash }
 }
+
+// ---- armor ----
+
+/// The six armor stats, in tooltip order. Pre-Edge of Fate armor shows the same values under
+/// these names (Mobility → Weapons, Resilience → Health, …).
+pub const STATS: [&str; 6] = ["Weapons", "Health", "Class", "Grenade", "Super", "Melee"];
+pub const LEGACY_STATS: [&str; 6] = ["Mobility", "Resilience", "Recovery", "Discipline", "Intellect", "Strength"];
+
+/// Armor 3.0 archetypes: (name, primary stat, secondary stat). The tertiary stat is random.
+pub const ARCHETYPES: [(&str, &str, &str); 6] = [
+    ("Brawler", "Melee", "Health"),
+    ("Bulwark", "Health", "Class"),
+    ("Grenadier", "Grenade", "Super"),
+    ("Gunner", "Weapons", "Grenade"),
+    ("Paragon", "Super", "Melee"),
+    ("Specialist", "Class", "Weapons"),
+];
+
+/// Below this, the three off-focus stats of an archetype piece (0 at base; masterworking adds a
+/// few points each) can't be mistaken for a legacy roll that spreads points over all six.
+const OFF_FOCUS_MAX: u32 = 15;
+
+#[derive(Debug, Clone)]
+pub struct ArmorRank {
+    pub grade: &'static str,
+    pub verdict: Verdict,
+    pub archetype: Option<&'static str>,
+    /// Primary, secondary, tertiary: the stats the piece is built around (archetype armor only).
+    pub focus: Vec<&'static str>,
+    pub total: u32,
+    pub tier: Option<u8>,
+    /// Pre-Armor 3.0 roll: points spread over all six stats, no archetype.
+    pub legacy: bool,
+    pub exotic: bool,
+}
+
+/// Grades armor on what the tooltip shows. The tier, when read, decides it. Otherwise archetype
+/// pieces grade on primary + secondary + tertiary (a Tier 5 piece has 30 + 25 + 20 = 75), and
+/// legacy pieces on their total, capped at B because they can't match a high-tier archetype piece.
+/// Exotics are always KEEP: they're one of a kind.
+pub fn rank_armor(tier_name: &str, stats: &[(&'static str, u32)], archetype: Option<&'static str>, tier: Option<u8>) -> ArmorRank {
+    let exotic = tier_name.eq_ignore_ascii_case("exotic");
+    let total: u32 = stats.iter().map(|s| s.1).sum();
+    let mut sorted = stats.to_vec();
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.1));
+    let value = |name: &str| stats.iter().find(|s| s.0 == name).map_or(0, |s| s.1);
+
+    let archetype = archetype.or_else(|| {
+        if sorted.len() < STATS.len() || sorted[3..].iter().map(|s| s.1).sum::<u32>() > OFF_FOCUS_MAX {
+            return None;
+        }
+        let (a, b) = (sorted[0].0, sorted[1].0);
+        ARCHETYPES.iter().find(|t| (t.1 == a && t.2 == b) || (t.1 == b && t.2 == a)).map(|t| t.0)
+    });
+    let focus: Vec<&'static str> = match archetype.and_then(|a| ARCHETYPES.iter().find(|t| t.0 == a)) {
+        Some(&(_, p, s)) => {
+            let tertiary = sorted.iter().find(|x| x.0 != p && x.0 != s && x.1 > 0).map(|x| x.0);
+            [Some(p), Some(s), tertiary].into_iter().flatten().collect()
+        }
+        None => vec![],
+    };
+    let legacy = archetype.is_none() && stats.len() == STATS.len();
+
+    let grade = match tier {
+        Some(5..) => "S",
+        Some(4) => "A",
+        Some(3) => "B",
+        Some(2) => "C",
+        Some(_) => "D",
+        None if !focus.is_empty() => match focus.iter().map(|f| value(f)).sum::<u32>() {
+            s if s >= 75 => "S",
+            s if s >= 68 => "A",
+            s if s >= 60 => "B",
+            s if s >= 52 => "C",
+            _ => "D",
+        },
+        None if legacy => match total {
+            t if t >= 64 => "B",
+            t if t >= 58 => "C",
+            _ => "D",
+        },
+        None => "?",
+    };
+    let verdict = if exotic {
+        Verdict::Keep
+    } else {
+        match grade {
+            "S" | "A" | "B" => Verdict::Keep,
+            "?" => Verdict::NoData,
+            _ => Verdict::Delete,
+        }
+    };
+    ArmorRank { grade, verdict, archetype, focus, total, tier, legacy, exotic }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(v: [u32; 6]) -> Vec<(&'static str, u32)> {
+        STATS.iter().copied().zip(v).collect()
+    }
+
+    #[test]
+    fn infers_archetype_and_grades_focus() {
+        // Gunner: Weapons 30, Grenade 25, tertiary Melee 20.
+        let r = rank_armor("Legendary", &stats([30, 0, 0, 25, 0, 20]), None, None);
+        assert_eq!(r.archetype, Some("Gunner"));
+        assert_eq!(r.focus, ["Weapons", "Grenade", "Melee"]);
+        assert_eq!((r.grade, r.verdict), ("S", Verdict::Keep));
+
+        // Masterwork points on the off-focus stats don't hide the archetype.
+        let r = rank_armor("Legendary", &stats([20, 5, 5, 16, 5, 11]), None, None);
+        assert_eq!(r.archetype, Some("Gunner"));
+        assert_eq!((r.grade, r.verdict), ("D", Verdict::Delete));
+    }
+
+    #[test]
+    fn tier_overrides_stats() {
+        let r = rank_armor("Legendary", &stats([20, 0, 0, 16, 0, 11]), Some("Gunner"), Some(4));
+        assert_eq!(r.grade, "A");
+    }
+
+    #[test]
+    fn legacy_roll() {
+        let r = rank_armor("Legendary", &stats([2, 20, 16, 10, 12, 6]), None, None);
+        assert!(r.legacy && r.archetype.is_none());
+        assert_eq!((r.grade, r.verdict), ("B", Verdict::Keep));
+        assert_eq!(rank_armor("Legendary", &stats([2, 10, 16, 10, 12, 6]), None, None).grade, "D");
+    }
+
+    #[test]
+    fn exotics_are_kept_and_unread_stats_are_no_data() {
+        assert_eq!(rank_armor("Exotic", &stats([2, 10, 16, 10, 12, 6]), None, None).verdict, Verdict::Keep);
+        assert_eq!(rank_armor("Legendary", &[], None, None).verdict, Verdict::NoData);
+    }
+}

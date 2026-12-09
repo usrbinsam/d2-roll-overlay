@@ -1,8 +1,8 @@
 //! The overlay: a click-through, always-on-top window that sits next to the in-game tooltip.
 //! A worker thread captures the screen around the cursor, recognizes the tooltip and ranks it.
 
-use crate::rank::{self, Rank, Verdict};
-use crate::tooltip::Recognizer;
+use crate::rank::{self, ArmorRank, Rank, Verdict};
+use crate::tooltip::{Found, Recognizer};
 use crate::{data, ocr, win};
 use anyhow::Result;
 use eframe::egui::{self, Color32, RichText};
@@ -12,8 +12,7 @@ use std::time::Duration;
 #[derive(Clone)]
 struct Shown {
     name: String,
-    rank: Rank,
-    perks: Vec<(String, bool)>,
+    body: Body,
     /// Where the badge goes: top-left and width in physical screen pixels, beside the tooltip.
     x: i32,
     y: i32,
@@ -27,6 +26,12 @@ impl Shown {
     fn top(&self, h: i32) -> i32 {
         self.y.min(self.mon_y.1 - h).max(self.mon_y.0)
     }
+}
+
+#[derive(Clone)]
+enum Body {
+    Weapon { rank: Rank, perks: Vec<(String, bool)> },
+    Armor { rank: ArmorRank, stats: Vec<(&'static str, u32)> },
 }
 
 #[derive(Default)]
@@ -195,6 +200,9 @@ fn worker(ctx: &egui::Context, state: &Mutex<State>, always: bool, hwnd: Option<
         }
     };
     set(None, "ready");
+    // The last inspect-view reading, so perks hidden under the game's perk tooltip while the
+    // cursor hovers the grid keep counting (see `Tooltip::fill_from`).
+    let mut last_inspect: Option<(crate::tooltip::Tooltip, std::time::Instant)> = None;
     loop {
         std::thread::sleep(Duration::from_millis(120));
         if demo.is_none() && !always && !destiny_focused() {
@@ -245,15 +253,38 @@ fn worker(ctx: &egui::Context, state: &Mutex<State>, always: bool, hwnd: Option<
                 continue;
             }
         };
-        let Some(tt) = found else {
+        let Some(found) = found else {
             set(None, "no tooltip");
             continue;
         };
-        let have: Vec<String> = tt.perks.iter().map(|p| p.name.clone()).collect();
-        let rank = rank::rank(&tt.weapon, &have);
+        let (t_left, t_top, t_width, _) = found.rect();
+        let name = found.name().to_string();
+        let body = match found {
+            Found::Weapon(mut tt) => {
+                if tt.inspect {
+                    // A brief gap (one missed frame) keeps the memory; closing the view and
+                    // opening another copy takes longer, and a disagreeing cell resets it anyway.
+                    if let Some((prev, at)) = &last_inspect
+                        && at.elapsed() < Duration::from_secs(3)
+                    {
+                        tt.fill_from(prev);
+                    }
+                    last_inspect = Some((tt.clone(), std::time::Instant::now()));
+                }
+                let have: Vec<String> = tt.perks.iter().map(|p| p.name.clone()).collect();
+                Body::Weapon {
+                    rank: rank::rank(&tt.weapon, &have),
+                    perks: tt.perks.iter().map(|p| (p.name.clone(), p.uncertain)).collect(),
+                }
+            }
+            Found::Armor(at) => Body::Armor {
+                rank: rank::rank_armor(&at.armor.tier, &at.stats, at.archetype, at.tier),
+                stats: at.stats,
+            },
+        };
         // Beside the tooltip, on whichever side has room (all physical pixels).
         let ox = (mx + x0) as f32;
-        let (left, right) = (ox + tt.left, ox + tt.left + tt.width);
+        let (left, right) = (ox + t_left, ox + t_left + t_width);
         let w_px = (W * mon.scale_factor().unwrap_or(1.0)).round() as i32;
         let gap = 12.0;
         let x = if right + gap + w_px as f32 <= (mx + mw) as f32 {
@@ -261,12 +292,11 @@ fn worker(ctx: &egui::Context, state: &Mutex<State>, always: bool, hwnd: Option<
         } else {
             (left - gap - w_px as f32).max(mx as f32)
         };
-        let y = (my as f32 + tt.top).max(my as f32);
+        let y = (my as f32 + t_top).max(my as f32);
         set(
             Some(Shown {
-                name: tt.weapon.name.clone(),
-                rank,
-                perks: tt.perks.iter().map(|p| (p.name.clone(), p.uncertain)).collect(),
+                name,
+                body,
                 x: x.round() as i32,
                 y: y.round() as i32,
                 w_px,
@@ -283,6 +313,66 @@ struct App {
 }
 
 const W: f32 = 380.0;
+const GOOD: Color32 = Color32::from_rgb(140, 210, 150);
+const WANT: Color32 = Color32::from_rgb(200, 170, 110);
+
+fn weapon_details(ui: &mut egui::Ui, rank: &Rank, perks: &[(String, bool)], accent: Color32) {
+    if rank.trash {
+        ui.label(RichText::new("On the community trash list").color(accent));
+    }
+    for (label, best) in [("PvE", &rank.pve), ("PvP", &rank.pvp)] {
+        let Some(b) = best else { continue };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{label} {}", b.grade)).strong().color(NEAR_WHITE));
+            if !b.have.is_empty() {
+                ui.label(RichText::new(b.have.join(", ")).color(GOOD));
+            }
+            if !b.missing.is_empty() {
+                ui.label(RichText::new(format!("wants {}", b.missing.join(", "))).color(WANT));
+            }
+        });
+    }
+    if rank.verdict == Verdict::NoData {
+        ui.label(RichText::new("No community wishlist entries for this weapon.").color(Color32::GRAY));
+    }
+    ui.add_space(2.0);
+    let read: Vec<String> = perks.iter().map(|(n, unsure)| if *unsure { format!("{n}?") } else { n.clone() }).collect();
+    ui.label(RichText::new(format!("read: {}", read.join(", "))).small().color(Color32::DARK_GRAY));
+}
+
+fn armor_details(ui: &mut egui::Ui, rank: &ArmorRank, stats: &[(&'static str, u32)]) {
+    let mut summary: Vec<String> = Vec::new();
+    if rank.exotic {
+        summary.push("Exotic".into());
+    }
+    match (rank.archetype, rank.legacy) {
+        (Some(a), _) => summary.push(a.into()),
+        (None, true) => summary.push("Legacy roll".into()),
+        _ => {}
+    }
+    if let Some(t) = rank.tier {
+        summary.push(format!("Tier {t}"));
+    }
+    if !stats.is_empty() {
+        summary.push(format!("total {}", rank.total));
+    }
+    if !summary.is_empty() {
+        ui.label(RichText::new(summary.join(" · ")).strong().color(NEAR_WHITE));
+    }
+    if stats.is_empty() {
+        ui.label(RichText::new("Couldn't read this piece's stats.").color(Color32::GRAY));
+        return;
+    }
+    // Focus stats first (primary, secondary, tertiary), then the rest.
+    let mut ordered: Vec<&(&str, u32)> = rank.focus.iter().filter_map(|f| stats.iter().find(|s| s.0 == *f)).collect();
+    ordered.extend(stats.iter().filter(|s| !rank.focus.contains(&s.0)));
+    ui.horizontal_wrapped(|ui| {
+        for (name, v) in ordered {
+            let color = if rank.focus.contains(name) { GOOD } else { Color32::GRAY };
+            ui.label(RichText::new(format!("{name} {v}")).color(color));
+        }
+    });
+}
 /// Pure white is the color key (`win`) and would be see-through, so text never uses it.
 const NEAR_WHITE: Color32 = Color32::from_rgb(250, 250, 250);
 
@@ -304,7 +394,11 @@ impl eframe::App for App {
         };
         let ppp = ctx.pixels_per_point();
 
-        let (accent, word) = match s.rank.verdict {
+        let (verdict, grade) = match &s.body {
+            Body::Weapon { rank, .. } => (rank.verdict, rank.grade),
+            Body::Armor { rank, .. } => (rank.verdict, rank.grade),
+        };
+        let (accent, word) = match verdict {
             Verdict::Keep => (Color32::from_rgb(80, 200, 120), "KEEP"),
             Verdict::Delete => (Color32::from_rgb(230, 80, 70), "DELETE"),
             Verdict::NoData => (Color32::from_rgb(160, 160, 170), "NO DATA"),
@@ -318,33 +412,15 @@ impl eframe::App for App {
                 ui.set_width(W - 24.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(word).size(26.0).strong().color(accent));
-                    ui.label(RichText::new(s.rank.grade).size(26.0).strong().color(NEAR_WHITE));
+                    ui.label(RichText::new(grade).size(26.0).strong().color(NEAR_WHITE));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(&s.name).color(Color32::GRAY));
                     });
                 });
-                if s.rank.trash {
-                    ui.label(RichText::new("On the community trash list").color(accent));
+                match &s.body {
+                    Body::Weapon { rank, perks } => weapon_details(ui, rank, perks, accent),
+                    Body::Armor { rank, stats } => armor_details(ui, rank, stats),
                 }
-                for (label, best) in [("PvE", &s.rank.pve), ("PvP", &s.rank.pvp)] {
-                    let Some(b) = best else { continue };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("{label} {}", b.grade)).strong().color(NEAR_WHITE));
-                        if !b.have.is_empty() {
-                            ui.label(RichText::new(b.have.join(", ")).color(Color32::from_rgb(140, 210, 150)));
-                        }
-                        if !b.missing.is_empty() {
-                            ui.label(RichText::new(format!("wants {}", b.missing.join(", "))).color(Color32::from_rgb(200, 170, 110)));
-                        }
-                    });
-                }
-                if s.rank.verdict == Verdict::NoData {
-                    ui.label(RichText::new("No community wishlist entries for this weapon.").color(Color32::GRAY));
-                }
-                ui.add_space(2.0);
-                let read: Vec<String> =
-                    s.perks.iter().map(|(n, unsure)| if *unsure { format!("{n}?") } else { n.clone() }).collect();
-                ui.label(RichText::new(format!("read: {}", read.join(", "))).small().color(Color32::DARK_GRAY));
             });
         // Fit the window to the content (physical pixels; `win::place` skips no-ops).
         let height_px = ((ui.min_rect().height() + 4.0).max(40.0) * ppp).round() as i32;

@@ -1,4 +1,4 @@
-//! Builds a compact weapon index from the Bungie manifest and the voltron wishlist,
+//! Builds a compact weapon + armor index from the Bungie manifest and the voltron wishlist,
 //! and caches it (plus perk icons) under `data/`.
 
 use anyhow::{Context, Result, bail};
@@ -11,12 +11,16 @@ const VOLTRON: &str =
     "https://raw.githubusercontent.com/48klocs/dim-wish-list-sources/master/voltron.txt";
 const CAT_WEAPON_PERKS: u32 = 4241085061;
 const CAT_INTRINSIC: u32 = 3956125808;
+const ITEM_TYPE_ARMOR: i32 = 2;
 const ITEM_TYPE_WEAPON: i32 = 3;
 
 #[derive(Serialize, Deserialize)]
 pub struct Index {
     pub manifest_version: String,
     pub weapons: Vec<Weapon>,
+    /// Missing from indexes built before armor support; `load` rebuilds those.
+    #[serde(default)]
+    pub armor: Vec<Armor>,
     /// perk name -> icon paths (base and enhanced usually share one)
     pub perk_icons: BTreeMap<String, Vec<String>>,
     pub notes: Vec<String>,
@@ -33,6 +37,16 @@ pub struct Weapon {
     pub perks: Vec<String>,
     pub rolls: Vec<Roll>,
     pub trash: Vec<Vec<String>>,
+}
+
+/// An armor piece. Its stats roll randomly, so only what identifies the tooltip is kept.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Armor {
+    pub name: String,
+    /// "Helmet", "Gauntlets", "Chest Armor", "Leg Armor", "Hunter Cloak", …
+    pub kind: String,
+    pub tier: String,
+    pub flavor: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -138,7 +152,7 @@ pub fn update() -> Result<Index> {
     let wishlist = String::from_utf8_lossy(&get(VOLTRON)?).into_owned();
     let index = build(version, &items, &plugsets, &wishlist)?;
     std::fs::write(dir.join("index.json"), serde_json::to_vec(&index)?)?;
-    eprintln!("indexed {} weapons", index.weapons.len());
+    eprintln!("indexed {} weapons, {} armor pieces", index.weapons.len(), index.armor.len());
     Ok(index)
 }
 
@@ -147,7 +161,12 @@ pub fn load() -> Result<Index> {
     if !path.exists() {
         return update();
     }
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    let index: Index = serde_json::from_slice(&std::fs::read(path)?)?;
+    if index.armor.is_empty() {
+        eprintln!("index predates armor support, rebuilding…");
+        return update();
+    }
+    Ok(index)
 }
 
 fn build(
@@ -160,6 +179,19 @@ fn build(
     let mut perk_icons: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut by_name: BTreeMap<String, Weapon> = BTreeMap::new();
     let mut hash_to_name: HashMap<u32, String> = HashMap::new();
+    let mut armor: BTreeMap<String, Armor> = BTreeMap::new();
+
+    for def in items.values() {
+        let name = &def.display_properties.name;
+        if def.item_type == ITEM_TYPE_ARMOR && !name.is_empty() && !def.item_type_display_name.is_empty() {
+            armor.entry(name.clone()).or_insert_with(|| Armor {
+                name: name.clone(),
+                kind: def.item_type_display_name.clone(),
+                tier: def.inventory.as_ref().map(|i| i.tier_type_name.clone()).unwrap_or_default(),
+                flavor: def.flavor_text.clone(),
+            });
+        }
+    }
 
     for (&hash, def) in items {
         if def.item_type != ITEM_TYPE_WEAPON || def.display_properties.name.is_empty() {
@@ -319,6 +351,7 @@ fn build(
     Ok(Index {
         manifest_version: version,
         weapons: by_name.into_values().collect(),
+        armor: armor.into_values().collect(),
         perk_icons: perk_icons.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect(),
         notes,
     })
