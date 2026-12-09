@@ -43,7 +43,7 @@ fn missing_columns(perks: &[DetectedPerk]) -> Option<String> {
     let xs: Vec<f32> = cols.iter().map(|c| c[0].x).collect();
     let gaps: Vec<f32> = xs.windows(2).map(|w| w[1] - w[0]).collect();
     let pitch = gaps.iter().copied().fold(f32::MAX, f32::min);
-    gaps.iter().any(|&g| g > pitch * 1.6).then(|| "a perk column wasn't read".to_string())
+    gaps.iter().any(|&g| g > pitch * 1.6).then(|| "a perk column was missed".to_string())
 }
 
 /// Ranks what the recognizer read, downgrading to `Unsure` when a doubtful perk (swapped for
@@ -59,11 +59,11 @@ pub fn rank_reading(weapon: &Weapon, perks: &[DetectedPerk], unread: usize) -> R
     let mut flip: Option<String> = None;
     for p in &doubts {
         let without: Vec<String> = have.iter().filter(|n| **n != p.name).cloned().collect();
-        let mut variants = vec![(without.clone(), format!("{}? may be misread", p.name))];
+        let mut variants = vec![(without.clone(), format!("{} may be misread", p.name))];
         if let Some((alt, _, _)) = p.alts.get(1) {
             let mut v = without;
             v.push(alt.clone());
-            variants.push((v, format!("{}? could be {alt}", p.name)));
+            variants.push((v, format!("{} or {alt}?", p.name)));
         }
         if let Some((_, why)) = variants.into_iter().find(|(v, _)| rank(weapon, v).verdict != r.verdict) {
             flip = Some(why);
@@ -72,8 +72,8 @@ pub fn rank_reading(weapon: &Weapon, perks: &[DetectedPerk], unread: usize) -> R
     }
     let missing = match unread {
         0 => missing_columns(perks),
-        1 => Some("1 perk icon couldn't be identified".to_string()),
-        n => Some(format!("{n} perk icons couldn't be identified")),
+        1 => Some("1 icon unreadable".to_string()),
+        n => Some(format!("{n} icons unreadable")),
     };
     r.certainty = match (flip, missing) {
         (Some(why), _) => {
@@ -88,7 +88,7 @@ pub fn rank_reading(weapon: &Weapon, perks: &[DetectedPerk], unread: usize) -> R
         (None, Some(why)) => Certainty::Medium(why),
         (None, None) if !doubts.is_empty() => {
             let n = doubts.len();
-            Certainty::Medium(format!("{n} perk{} unclear, verdict holds either way", if n == 1 { "" } else { "s" }))
+            Certainty::Medium(format!("{n} unclear, same verdict"))
         }
         (None, None) => Certainty::High,
     };

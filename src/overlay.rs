@@ -391,14 +391,37 @@ fn perk_columns(perks: &[crate::tooltip::DetectedPerk]) -> Vec<Vec<(String, bool
         .collect()
 }
 
-/// One perk as read: outlined in green when it counts toward the grade, `?` when unsure.
-fn perk_chip(ui: &mut egui::Ui, name: &str, uncertain: bool, counts: bool) {
+/// One perk as read, in a box of fixed width so the list lines up as a table: outlined in green
+/// when it counts toward the grade, `?` when unsure.
+fn perk_chip(ui: &mut egui::Ui, name: &str, uncertain: bool, counts: bool, width: f32) {
     let text = if uncertain { format!("{name}?") } else { name.to_string() };
     let (color, stroke) = if counts { (GOOD, egui::Stroke::new(1.5, GOOD)) } else { (DIM, egui::Stroke::new(1.0, Color32::from_gray(70))) };
-    egui::Frame::new().stroke(stroke).corner_radius(4.0).inner_margin(egui::Margin::symmetric(5, 1)).show(ui, |ui| {
+    let margin = egui::Margin::symmetric(5, 1);
+    egui::Frame::new().stroke(stroke).corner_radius(4.0).inner_margin(margin).show(ui, |ui| {
+        ui.set_width(width - margin.sum().x - 2.0 * stroke.width);
         let t = RichText::new(text).size(TEXT - 1.0).color(color);
         ui.label(if counts { t.strong() } else { t });
     });
+}
+
+/// The perks read, one row per tooltip column (numbered from the left), two boxes per line.
+fn perk_table(ui: &mut egui::Ui, columns: &[Vec<(String, bool)>], counts: &[String]) {
+    const GUTTER: f32 = 14.0;
+    const GAP: f32 = 4.0;
+    const PER_LINE: usize = 2;
+    let chip_w = (ui.available_width() - GUTTER - GAP * PER_LINE as f32) / PER_LINE as f32;
+    for (i, col) in columns.iter().enumerate() {
+        for (j, line) in col.chunks(PER_LINE).enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(GAP, 3.0);
+                let n = if j == 0 { format!("{}", i + 1) } else { String::new() };
+                ui.add_sized([GUTTER, 18.0], egui::Label::new(RichText::new(n).size(TEXT - 3.0).color(DIM)));
+                for (name, unsure) in line {
+                    perk_chip(ui, name, *unsure, counts.contains(name), chip_w);
+                }
+            });
+        }
+    }
 }
 
 fn weapon_details(ui: &mut egui::Ui, rank: &Rank, columns: &[Vec<(String, bool)>], accent: Color32) {
@@ -418,14 +441,7 @@ fn weapon_details(ui: &mut egui::Ui, rank: &Rank, columns: &[Vec<(String, bool)>
         ui.label(RichText::new("No community wishlist entries for this weapon.").size(TEXT).color(Color32::GRAY));
     }
     ui.add_space(4.0);
-    for col in columns {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-            for (name, unsure) in col {
-                perk_chip(ui, name, *unsure, rank.counts.contains(name));
-            }
-        });
-    }
+    perk_table(ui, columns, &rank.counts);
 }
 
 fn armor_details(ui: &mut egui::Ui, rank: &ArmorRank, stats: &[(&'static str, u32)]) {
