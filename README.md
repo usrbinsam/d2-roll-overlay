@@ -20,8 +20,8 @@ It only reads the screen. It never sends input to the game or touches your accou
    correlation on the glyph). This covers selected, unselected and enhanced perks.
 4. The perks are scored against the [voltron](https://github.com/48klocs/dim-wish-list-sources)
    wishlist (the same one DIM uses). Traits count double, barrels and mags single. The best
-   matching roll gives the grade: S = exact, A ≥ 80%, B ≥ 60% (KEEP), and C/D or trash-listed
-   (DELETE).
+   matching roll gives the grade: S = exact, A ≥ 80%, B ≥ 60%, C ≥ 33%, else D. By default S–B is
+   KEEP and C/D or trash-listed is DELETE (see [Config](#config)).
 
 Armor has no community wishlist, so it's graded on its stats instead. OCR finds the type line
 (`Helmet`, `Leg Armor`, `Hunter Cloak`, …) under a known armor name and reads the six stat rows.
@@ -32,7 +32,7 @@ Armor has no community wishlist, so it's graded on its stats instead. OCR finds 
   C ≥ 52.
 - Legacy (pre-Edge of Fate) rolls spread points over all six stats. They're graded on the total
   (B ≥ 64, C ≥ 58) and never above B.
-- S–B is KEEP and C–D is DELETE. Exotics are always KEEP.
+- By default S–B is KEEP and C–D is DELETE. Exotics are always KEEP.
 
 ## Use
 
@@ -43,9 +43,25 @@ target\release\d2-roll-overlay             # run the overlay; Ctrl+C in the cons
 ```
 
 - Run Destiny 2 in **borderless windowed** (or windowed). Exclusive fullscreen draws over any overlay.
-- Data (index + perk icons) lives in `%LOCALAPPDATA%-roll-overlay`.
+- Data (index + perk icons) lives in `%LOCALAPPDATA%\d2-roll-overlay`.
 - The overlay blacks out its own window in each capture before OCR, so it never reads its own text
   but stays visible in screen shares. `--hide-from-capture` hides it from all capture instead.
+
+## Config
+
+`%LOCALAPPDATA%\d2-roll-overlay\config.json` sets which grades count as KEEP. It's created with
+the defaults on first run:
+
+```json
+{
+  "keep_weapons": "B",
+  "keep_armor": "B"
+}
+```
+
+Each value is the lowest grade (`S`, `A`, `B`, `C` or `D`) that's KEEP; anything below is DELETE.
+For example `"keep_weapons": "S"` keeps only exact wishlist rolls. Trash-listed weapons are always
+DELETE and exotic armor is always KEEP. Restart the overlay after editing.
 
 Troubleshooting:
 

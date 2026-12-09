@@ -1,3 +1,4 @@
+mod config;
 mod data;
 mod ocr;
 mod overlay;
@@ -72,15 +73,22 @@ fn snap(delay: u64) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        None | Some("--always" | "--hide-from-capture" | "--demo") => overlay::run(overlay::Options {
-            always: args.iter().any(|a| a == "--always"),
-            hide_from_capture: args.iter().any(|a| a == "--hide-from-capture"),
-            demo: args.iter().position(|a| a == "--demo").and_then(|i| args.get(i + 1)).cloned(),
-        })?,
+        None | Some("--always" | "--hide-from-capture" | "--demo") => {
+            let c = config::load()?;
+            eprintln!("KEEP weapons graded {} or better, armor {} or better ({})", c.keep_weapons, c.keep_armor, config::path().display());
+            overlay::run(overlay::Options {
+                always: args.iter().any(|a| a == "--always"),
+                hide_from_capture: args.iter().any(|a| a == "--hide-from-capture"),
+                demo: args.iter().position(|a| a == "--demo").and_then(|i| args.get(i + 1)).cloned(),
+            })?
+        }
         Some("update") => {
             data::update()?;
         }
-        Some("analyze") if args.len() > 2 => analyze(&args[2])?,
+        Some("analyze") if args.len() > 2 => {
+            config::load()?;
+            analyze(&args[2])?
+        }
         Some("snap") => snap(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5))?,
         _ => eprintln!(
             "usage:\n  d2-roll-overlay              run the overlay (while Destiny 2 is focused)\n  d2-roll-overlay --always     run the overlay regardless of focus (testing)\n  d2-roll-overlay --hide-from-capture  also hide the overlay from screen shares/recordings\n  d2-roll-overlay --demo <png>  show the badge for a screenshot, placed at the cursor\n  d2-roll-overlay update       refresh manifest + wishlist\n  d2-roll-overlay analyze <png>  rank a screenshot (D2_DEBUG=1 for details)\n  d2-roll-overlay snap [secs]  save a screenshot of the screen under the cursor"

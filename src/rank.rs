@@ -167,7 +167,7 @@ pub fn rank(weapon: &Weapon, have: &[String]) -> Rank {
     let g = if any.is_some() { grade(score) } else { "?" };
     let verdict = if any.is_none() {
         Verdict::NoData
-    } else if trash || score < 0.6 {
+    } else if trash || !crate::config::get().keeps_weapon(g) {
         Verdict::Delete
     } else {
         Verdict::Keep
@@ -269,8 +269,8 @@ pub fn rank_armor(tier_name: &str, stats: &[(&'static str, u32)], archetype: Opt
         Verdict::Keep
     } else {
         match grade {
-            "S" | "A" | "B" => Verdict::Keep,
             "?" => Verdict::NoData,
+            g if crate::config::get().keeps_armor(g) => Verdict::Keep,
             _ => Verdict::Delete,
         }
     };
